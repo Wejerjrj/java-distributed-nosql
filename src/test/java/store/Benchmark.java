@@ -5,7 +5,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * A standalone benchmarking tool to measure the throughput and latency
+ * A standalone benchmarking tool designed to measure the throughput and latency
  * of the KeyValueStore engine under highly concurrent workloads.
  */
 public class Benchmark {
@@ -14,13 +14,21 @@ public class Benchmark {
     private static final int NUM_OPERATIONS_PER_THREAD = 10000;
     private static final int TOTAL_OPERATIONS = NUM_THREADS * NUM_OPERATIONS_PER_THREAD;
 
+    /**
+     * Executes the benchmarking suite.
+     * Initializes the storage engine and triggers both write and read performance tests.
+     *
+     * @param args Command line arguments (unused).
+     * @throws InterruptedException If the main thread is interrupted while waiting for worker threads.
+     */
     public static void main(String[] args) throws InterruptedException {
         System.out.println("=== IN-MEMORY DATABASE BENCHMARK ===");
         System.out.println("Concurrency Level : " + NUM_THREADS + " threads");
         System.out.println("Total Operations  : " + TOTAL_OPERATIONS);
         System.out.println("-------------------------------------------------");
 
-        KeyValueStore store = new LruCacheStore(TOTAL_OPERATIONS);
+        // The store. prefix is redundant since we are inside the store package
+        KeyValueStore store = new ShardedCacheStore(TOTAL_OPERATIONS, 16);
 
         runWriteBenchmark(store);
         runReadBenchmark(store);
@@ -29,6 +37,14 @@ public class Benchmark {
         System.out.println("Benchmark completed.");
     }
 
+    /**
+     * Simulates a highly concurrent write-heavy workload.
+     * Measures the time required for the thread pool to execute a fixed number of SET operations
+     * and calculates the resulting throughput.
+     *
+     * @param store The storage engine being tested.
+     * @throws InterruptedException If the thread is interrupted while awaiting the countdown latch.
+     */
     private static void runWriteBenchmark(KeyValueStore store) throws InterruptedException {
         ExecutorService executor = Executors.newFixedThreadPool(NUM_THREADS);
         CountDownLatch latch = new CountDownLatch(NUM_THREADS);
@@ -57,6 +73,14 @@ public class Benchmark {
         System.out.printf("WRITE (SET) Throughput : %,.2f ops/sec (Time: %d ms)%n", opsPerSec, durationMs);
     }
 
+    /**
+     * Simulates a highly concurrent read-heavy workload.
+     * Measures the time required for the thread pool to execute a fixed number of GET operations
+     * and calculates the resulting throughput.
+     *
+     * @param store The storage engine being tested.
+     * @throws InterruptedException If the thread is interrupted while awaiting the countdown latch.
+     */
     private static void runReadBenchmark(KeyValueStore store) throws InterruptedException {
         ExecutorService executor = Executors.newFixedThreadPool(NUM_THREADS);
         CountDownLatch latch = new CountDownLatch(NUM_THREADS);
