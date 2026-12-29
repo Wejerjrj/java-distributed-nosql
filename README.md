@@ -1,7 +1,6 @@
 # Distributed In-Memory NoSQL Database
 
-![Build: Passing](https://img.shields.io/badge/Build-Passing-brightgreen.svg?style=flat-square)
-![Tests: 17/17 Passed](https://img.shields.io/badge/Tests-17/17_Passed-brightgreen.svg?style=flat-square)
+[![tests](https://github.com/Wejerjrj/java-distributed-nosql/actions/workflows/tests.yml/badge.svg)](https://github.com/Wejerjrj/java-distributed-nosql/actions/workflows/tests.yml)
 ![Java: 11+](https://img.shields.io/badge/Java-11%2B-blue.svg?style=flat-square)
 ![Dependencies: Zero](https://img.shields.io/badge/Dependencies-Zero-orange.svg?style=flat-square)
 
