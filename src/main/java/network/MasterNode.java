@@ -25,6 +25,9 @@ public class MasterNode {
 
         masterStore.replayLog();
 
+        // On Ctrl+C or a normal stop, write every queued entry to disk before the JVM exits.
+        Runtime.getRuntime().addShutdownHook(new Thread(masterStore::close, "wal-shutdown"));
+
         DatabaseServer server = new DatabaseServer(masterStore, 9000);
         server.start();
     }

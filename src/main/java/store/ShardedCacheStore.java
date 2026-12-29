@@ -65,10 +65,19 @@ public class ShardedCacheStore implements KeyValueStore {
 
     @Override
     public void setEx(String key, String value, int seconds) {
+        setExAt(key, value, System.currentTimeMillis() + (seconds * 1000L));
+    }
+
+    @Override
+    public void setExAt(String key, String value, long expireAtMillis) {
         CacheShard shard = getShard(key);
-        long expireAt = System.currentTimeMillis() + (seconds * 1000L);
-        String evictedKey = shard.set(key, value, expireAt);
+        String evictedKey = shard.set(key, value, expireAtMillis);
         updateIndexesOnWrite(key, evictedKey);
+    }
+
+    @Override
+    public Entry getEntry(String key) {
+        return getShard(key).getEntry(key);
     }
 
     /**

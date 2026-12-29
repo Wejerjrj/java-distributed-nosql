@@ -217,6 +217,28 @@ public class CacheShard {
     }
 
     /**
+     * Reads the value and the absolute expiry time of a key in one step,
+     * without changing its LRU position.
+     *
+     * @param key The key to look up.
+     * @return The entry, or null if the key does not exist or has expired.
+     */
+    public Entry getEntry(String key) {
+        lock.lock();
+        try {
+            Node node = cache.get(key);
+            if (node == null || isExpired(node, System.currentTimeMillis())) return null;
+            return new Entry(node.value, node.expireAt);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static boolean isExpired(Node node, long now) {
+        return node.expireAt > 0 && now > node.expireAt;
+    }
+
+    /**
      * Retrieves all keys currently stored in this shard.
      *
      * @return A list of all keys.

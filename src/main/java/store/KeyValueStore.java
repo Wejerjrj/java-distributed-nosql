@@ -27,6 +27,26 @@ public interface KeyValueStore {
     void setEx(String key, String value, int seconds);
 
     /**
+     * Stores a key-value pair that expires at an absolute point in time.
+     * Used to restore keys from the log or from the master without giving them
+     * their full time to live again.
+     *
+     * @param key            The unique identifier for the data.
+     * @param value          The string payload to store.
+     * @param expireAtMillis Absolute epoch time in milliseconds when the key expires.
+     */
+    void setExAt(String key, String value, long expireAtMillis);
+
+    /**
+     * Reads the value and the expiry time of a key in one step, without changing
+     * its LRU position.
+     *
+     * @param key The key to look up.
+     * @return The entry, or null if the key does not exist or has expired.
+     */
+    Entry getEntry(String key);
+
+    /**
      * Retrieves the value associated with the specified key.
      *
      * @param key The key to look up.
