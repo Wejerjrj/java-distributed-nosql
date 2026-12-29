@@ -16,6 +16,10 @@ Measured with `Benchmark.java`: 100 threads, 1,000,000 operations per phase, in 
 | **READ (GET)** | 100 Threads | **~3,496,503 ops/sec** | 286 ms |
 | **WRITE (SET)** | 100 Threads | **~436,872 ops/sec** | 2289 ms |
 
+Output of the run these numbers come from:
+
+![Benchmark output: 436,872 writes/sec and 3,496,503 reads/sec](docs/benchmark-result.png)
+
 > **How to read these numbers:** one run on my laptop, without JVM warm-up. They measure the storage engine directly, with no TCP and no disk (no WAL), so they are not what a client sees over the network.
 >
 > **Why reads are much faster than writes:** reads of different shards never wait for each other. Every write, however, also updates the Trie and the AVL tree, and both indexes share one global lock. That lock is the main write bottleneck: in 5 runs, the same write workload on the shards alone (without the indexes) was 5.7x to 14.4x faster.
@@ -42,6 +46,7 @@ Measured with `Benchmark.java`: 100 threads, 1,000,000 operations per phase, in 
 ```text
 java-distributed-nosql/
 ├── build.xml                   # Apache Ant build file
+├── docs/                       # Benchmark screenshot
 ├── .github/workflows/tests.yml # CI: runs `ant clean build` on Java 11
 ├── lib/                        # JUnit JARs (tests only)
 ├── src/
