@@ -2,9 +2,7 @@ package store;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -13,14 +11,15 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * The secondary indexes (Trie and AVL Tree) are protected by one global ReadWriteLock, so every
  * write still passes through that one lock when it updates the indexes.
  *
- * <p>Each shard also has a write lock that is held across the change in the shard <em>and</em> the
- * matching index update. Without it, a SET and a DELETE of the same key (or the TTL cleaner) could
- * update the shard in one order and the indexes in the other, leaving the indexes out of step.</p>
+ * <p><b>How the indexes stay correct.</b> After a write, the index update does not replay "what I
+ * just did". Under the index lock it reads the key's current state from its shard and copies it:
+ * present in the shard means present in the indexes, missing means removed. Whoever updates the
+ * index last therefore always copies the latest state, so two threads (or the TTL cleaner) racing
+ * on the same key cannot leave the indexes out of step with the data.</p>
  */
 public class ShardedCacheStore implements KeyValueStore {
 
     private final CacheShard[] shards;
-    private final Lock[] shardWriteLocks;
     private final int numShards;
 
     private final Trie trie;
@@ -36,13 +35,11 @@ public class ShardedCacheStore implements KeyValueStore {
     public ShardedCacheStore(int totalCapacity, int numShards) {
         this.numShards = numShards;
         this.shards = new CacheShard[numShards];
-        this.shardWriteLocks = new Lock[numShards];
 
         int capacityPerShard = Math.max(1, totalCapacity / numShards);
 
         for (int i = 0; i < numShards; i++) {
             this.shards[i] = new CacheShard(capacityPerShard);
-            this.shardWriteLocks[i] = new ReentrantLock();
         }
 
         this.trie = new Trie();
@@ -58,11 +55,7 @@ public class ShardedCacheStore implements KeyValueStore {
      * @return The corresponding CacheShard instance.
      */
     private CacheShard getShard(String key) {
-        return shards[shardIndex(key)];
-    }
-
-    private int shardIndex(String key) {
-        return Math.abs(key.hashCode() % numShards);
+        return shards[Math.abs(key.hashCode() % numShards)];
     }
 
     @Override
@@ -77,70 +70,26 @@ public class ShardedCacheStore implements KeyValueStore {
 
     @Override
     public void set(String key, String value) {
-        write(key, value, 0);
+        setExAt(key, value, 0);
     }
 
     @Override
     public void setEx(String key, String value, int seconds) {
-        write(key, value, System.currentTimeMillis() + (seconds * 1000L));
+        setExAt(key, value, System.currentTimeMillis() + (seconds * 1000L));
     }
 
     @Override
     public void setExAt(String key, String value, long expireAtMillis) {
-        write(key, value, expireAtMillis);
-    }
-
-    private void write(String key, String value, long expireAt) {
-        int index = shardIndex(key);
-        shardWriteLocks[index].lock();
-        try {
-            String evictedKey = shards[index].set(key, value, expireAt);
-            updateIndexesOnWrite(key, evictedKey);
-        } finally {
-            shardWriteLocks[index].unlock();
-        }
-    }
-
-    /**
-     * Safely updates the secondary indexes after a write operation.
-     *
-     * @param newKey     The newly inserted or updated key.
-     * @param evictedKey The key evicted by the LRU capacity policy, or null if no eviction occurred.
-     */
-    private void updateIndexesOnWrite(String newKey, String evictedKey) {
-        indexLock.writeLock().lock();
-        try {
-            trie.insert(newKey);
-            avlTree.insert(newKey);
-
-            if (evictedKey != null) {
-                trie.remove(evictedKey);
-                avlTree.delete(evictedKey);
-            }
-        } finally {
-            indexLock.writeLock().unlock();
-        }
+        String evictedKey = getShard(key).set(key, value, expireAtMillis);
+        if (evictedKey == null) syncIndexes(key);
+        else syncIndexes(key, evictedKey);
     }
 
     @Override
     public boolean delete(String key) {
-        int index = shardIndex(key);
-        shardWriteLocks[index].lock();
-        try {
-            boolean deleted = shards[index].delete(key);
-            if (deleted) {
-                indexLock.writeLock().lock();
-                try {
-                    trie.remove(key);
-                    avlTree.delete(key);
-                } finally {
-                    indexLock.writeLock().unlock();
-                }
-            }
-            return deleted;
-        } finally {
-            shardWriteLocks[index].unlock();
-        }
+        boolean deleted = getShard(key).delete(key);
+        if (deleted) syncIndexes(key);
+        return deleted;
     }
 
     @Override
@@ -150,26 +99,10 @@ public class ShardedCacheStore implements KeyValueStore {
 
     @Override
     public Long incr(String key) {
-        int index = shardIndex(key);
-        shardWriteLocks[index].lock();
-        try {
-            CacheShard shard = shards[index];
-            boolean existsBefore = shard.exists(key);
-            Long val = shard.incr(key);
-
-            if (!existsBefore) {
-                indexLock.writeLock().lock();
-                try {
-                    trie.insert(key);
-                    avlTree.insert(key);
-                } finally {
-                    indexLock.writeLock().unlock();
-                }
-            }
-            return val;
-        } finally {
-            shardWriteLocks[index].unlock();
-        }
+        Long val = getShard(key).incr(key);
+        // Only a new (or expired) key gets the value 1, so only then can its presence change.
+        if (val == 1L) syncIndexes(key);
+        return val;
     }
 
     @Override
@@ -179,21 +112,38 @@ public class ShardedCacheStore implements KeyValueStore {
 
     @Override
     public void flushAll() {
-        for (Lock lock : shardWriteLocks) lock.lock();
+        // Holding the index lock while clearing makes a concurrent write either fully before
+        // (cleared) or fully after (its index update waits and then copies the new state).
+        indexLock.writeLock().lock();
         try {
             for (CacheShard shard : shards) {
                 shard.clear();
             }
+            trie.clear();
+            avlTree.clear();
+        } finally {
+            indexLock.writeLock().unlock();
+        }
+    }
 
-            indexLock.writeLock().lock();
-            try {
-                trie.clear();
-                avlTree.clear();
-            } finally {
-                indexLock.writeLock().unlock();
+    /**
+     * Copies the current state of the given keys from their shards into both indexes.
+     * Lock order is always index lock, then shard lock; no code path takes them the other way.
+     */
+    private void syncIndexes(String... keys) {
+        indexLock.writeLock().lock();
+        try {
+            for (String key : keys) {
+                if (getShard(key).exists(key)) {
+                    trie.insert(key);
+                    avlTree.insert(key);
+                } else {
+                    trie.remove(key);
+                    avlTree.delete(key);
+                }
             }
         } finally {
-            for (int i = shardWriteLocks.length - 1; i >= 0; i--) shardWriteLocks[i].unlock();
+            indexLock.writeLock().unlock();
         }
     }
 
@@ -255,24 +205,10 @@ public class ShardedCacheStore implements KeyValueStore {
                     Thread.sleep(5000);
                     long now = System.currentTimeMillis();
 
-                    for (int i = 0; i < numShards; i++) {
-                        shardWriteLocks[i].lock();
-                        try {
-                            List<String> evicted = shards[i].cleanExpiredKeys(now);
-
-                            if (!evicted.isEmpty()) {
-                                indexLock.writeLock().lock();
-                                try {
-                                    for (String key : evicted) {
-                                        trie.remove(key);
-                                        avlTree.delete(key);
-                                    }
-                                } finally {
-                                    indexLock.writeLock().unlock();
-                                }
-                            }
-                        } finally {
-                            shardWriteLocks[i].unlock();
+                    for (CacheShard shard : shards) {
+                        List<String> evicted = shard.cleanExpiredKeys(now);
+                        if (!evicted.isEmpty()) {
+                            syncIndexes(evicted.toArray(new String[0]));
                         }
                     }
                 } catch (InterruptedException e) {
