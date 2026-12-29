@@ -1,5 +1,6 @@
 package network;
 
+import store.Entry;
 import store.KeyValueStore;
 
 import java.io.*;
@@ -9,26 +10,68 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * TCP server that accepts client connections and routes commands to the underlying KeyValueStore.
  * Handles replication by broadcasting write operations to connected replica nodes.
+ *
+ * <p>Replication sends results, not actions: an INCR is sent as the SET of its new value, so a
+ * replica that already has the value in its snapshot does not count it twice. A write and its
+ * broadcast happen while holding a lock for the key (one of {@value #STRIPES} striped locks), so
+ * replicas receive the writes to one key in the same order as the master applied them.</p>
  */
 public class DatabaseServer {
+    private static final int STRIPES = 64;
+
     private final KeyValueStore store;
     private final int port;
+    private final boolean readOnly;
     private final List<DataOutputStream> replicas = new CopyOnWriteArrayList<>();
     private final ExecutorService threadPool = Executors.newFixedThreadPool(100);
+    private final Lock[] writeStripes = new Lock[STRIPES];
 
     /**
-     * Constructs a new DatabaseServer.
+     * Constructs a new DatabaseServer that accepts reads and writes.
      *
      * @param store The underlying KeyValueStore engine.
      * @param port  The port on which the server will listen for incoming connections.
      */
     public DatabaseServer(KeyValueStore store, int port) {
+        this(store, port, false);
+    }
+
+    /**
+     * Constructs a new DatabaseServer.
+     *
+     * @param store    The underlying KeyValueStore engine.
+     * @param port     The port on which the server will listen for incoming connections.
+     * @param readOnly True for a replica: write commands from clients are refused, so the
+     *                 replica cannot become different from its master.
+     */
+    public DatabaseServer(KeyValueStore store, int port, boolean readOnly) {
         this.store = store;
         this.port = port;
+        this.readOnly = readOnly;
+        for (int i = 0; i < STRIPES; i++) writeStripes[i] = new ReentrantLock();
+    }
+
+    private Lock stripeFor(String key) {
+        return writeStripes[(key.hashCode() & 0x7fffffff) % STRIPES];
+    }
+
+    /**
+     * The replication command that recreates the current state of a key on a replica.
+     * The expiry is sent as the remaining milliseconds, so the clocks of the two machines
+     * do not need to agree.
+     */
+    static String[] stateOf(String key, Entry entry, long now) {
+        if (entry == null) return new String[]{"DELETE", key};
+        if (entry.expireAt == 0) return new String[]{"SET", key, entry.value};
+        long remaining = entry.expireAt - now;
+        if (remaining <= 0) return new String[]{"DELETE", key};
+        return new String[]{"SET_PX", key, entry.value, String.valueOf(remaining)};
     }
 
     /**
@@ -58,10 +101,7 @@ public class DatabaseServer {
         for (DataOutputStream replicaOut : replicas) {
             try {
                 synchronized (replicaOut) {
-                    replicaOut.writeInt(commandParts.length);
-                    for (String part : commandParts) {
-                        replicaOut.writeUTF(part);
-                    }
+                    writeCommand(replicaOut, commandParts);
                     replicaOut.flush();
                 }
             } catch (IOException e) {
@@ -114,81 +154,39 @@ public class DatabaseServer {
 
                     switch (command) {
                         case "SYNC":
+                            if (server.readOnly) {
+                                out.writeUTF(READ_ONLY_ERROR);
+                                break;
+                            }
                             server.replicas.add(out);
                             System.out.println("[Replication] New Replica connected. Starting state transfer...");
                             List<String> keys = store.getAllKeys();
                             synchronized (out) {
                                 for (String k : keys) {
-                                    String v = store.get(k);
-                                    if (v == null) continue;
-
-                                    long ttl = store.ttl(k);
-                                    if (ttl > 0) {
-                                        out.writeInt(4);
-                                        out.writeUTF("SET_EX");
-                                        out.writeUTF(k);
-                                        out.writeUTF(v);
-                                        out.writeUTF(String.valueOf(ttl));
-                                    } else {
-                                        out.writeInt(3);
-                                        out.writeUTF("SET");
-                                        out.writeUTF(k);
-                                        out.writeUTF(v);
-                                    }
+                                    Entry entry = store.getEntry(k);
+                                    if (entry == null) continue;
+                                    String[] snapshotEntry = stateOf(k, entry, System.currentTimeMillis());
+                                    if (snapshotEntry[0].equals("DELETE")) continue;
+                                    writeCommand(out, snapshotEntry);
                                 }
                                 out.flush();
                             }
                             System.out.println("[Replication] Snapshot transfer complete.");
                             break;
                         case "SET":
-                            if (parts.length == 3) {
-                                store.set(parts[1], parts[2]);
-                                out.writeUTF("OK");
-                                server.broadcastToReplicas(parts);
-                            } else out.writeUTF("Error: SET <key> <value>");
-                            break;
                         case "SET_EX":
-                            if (parts.length == 4) {
-                                try {
-                                    int seconds = Integer.parseInt(parts[3]);
-                                    store.setEx(parts[1], parts[2], seconds);
-                                    out.writeUTF("OK");
-                                    server.broadcastToReplicas(parts);
-                                } catch (NumberFormatException e) {
-                                    out.writeUTF("Error: Invalid time format");
-                                }
-                            } else out.writeUTF("Error: SET_EX <key> <value> <seconds>");
-                            break;
                         case "DELETE":
-                            if (parts.length == 2) {
-                                boolean deleted = store.delete(parts[1]);
-                                out.writeUTF(deleted ? "OK" : "(nil)");
-                                if (deleted) server.broadcastToReplicas(parts);
-                            } else out.writeUTF("Error: DELETE <key>");
+                        case "INCR":
+                        case "FLUSHALL":
+                            out.writeUTF(server.readOnly ? READ_ONLY_ERROR : executeWrite(command, parts));
                             break;
                         case "EXISTS":
                             if (parts.length == 2) out.writeUTF(store.exists(parts[1]) ? "(integer) 1" : "(integer) 0");
                             else out.writeUTF("Error: EXISTS <key>");
                             break;
-                        case "INCR":
-                            if (parts.length == 2) {
-                                try {
-                                    Long val = store.incr(parts[1]);
-                                    out.writeUTF("(integer) " + val);
-                                    server.broadcastToReplicas(parts);
-                                } catch (NumberFormatException e) {
-                                    out.writeUTF("Error: Value is not an integer");
-                                }
-                            } else out.writeUTF("Error: INCR <key>");
-                            break;
                         case "TTL":
                             if (parts.length == 2) out.writeUTF("(integer) " + store.ttl(parts[1]));
                             else out.writeUTF("Error: TTL <key>");
-                            break;
-                        case "FLUSHALL":
-                            store.flushAll();
-                            out.writeUTF("OK");
-                            server.broadcastToReplicas(parts);
                             break;
                         case "GET":
                             if (parts.length == 2) {
@@ -222,6 +220,94 @@ public class DatabaseServer {
             } catch (IOException e) {
                 // Unexpected network drop
             }
+        }
+
+        /**
+         * Runs one write command and sends its result to the replicas while holding the key's
+         * stripe lock, so the replicas see the writes to a key in the master's order.
+         *
+         * @return The reply for the client.
+         */
+        private String executeWrite(String command, String[] parts) {
+            try {
+                switch (command) {
+                    case "SET":
+                        if (parts.length != 3) return "Error: SET <key> <value>";
+                        return withKeyLock(parts[1], () -> {
+                            store.set(parts[1], parts[2]);
+                            server.broadcastToReplicas(new String[]{"SET", parts[1], parts[2]});
+                            return "OK";
+                        });
+                    case "SET_EX":
+                        if (parts.length != 4) return "Error: SET_EX <key> <value> <seconds>";
+                        int seconds;
+                        try {
+                            seconds = Integer.parseInt(parts[3]);
+                        } catch (NumberFormatException e) {
+                            return "Error: Invalid time format";
+                        }
+                        return withKeyLock(parts[1], () -> {
+                            store.setEx(parts[1], parts[2], seconds);
+                            server.broadcastToReplicas(
+                                    stateOf(parts[1], store.getEntry(parts[1]), System.currentTimeMillis()));
+                            return "OK";
+                        });
+                    case "DELETE":
+                        if (parts.length != 2) return "Error: DELETE <key>";
+                        return withKeyLock(parts[1], () -> {
+                            boolean deleted = store.delete(parts[1]);
+                            if (deleted) server.broadcastToReplicas(new String[]{"DELETE", parts[1]});
+                            return deleted ? "OK" : "(nil)";
+                        });
+                    case "INCR":
+                        if (parts.length != 2) return "Error: INCR <key>";
+                        return withKeyLock(parts[1], () -> {
+                            Long value;
+                            try {
+                                value = store.incr(parts[1]);
+                            } catch (NumberFormatException e) {
+                                return "Error: Value is not an integer";
+                            }
+                            // Send the result, not the action, so it can never be counted twice.
+                            server.broadcastToReplicas(
+                                    stateOf(parts[1], store.getEntry(parts[1]), System.currentTimeMillis()));
+                            return "(integer) " + value;
+                        });
+                    case "FLUSHALL":
+                        for (Lock lock : server.writeStripes) lock.lock();
+                        try {
+                            store.flushAll();
+                            server.broadcastToReplicas(new String[]{"FLUSHALL"});
+                            return "OK";
+                        } finally {
+                            for (int i = STRIPES - 1; i >= 0; i--) server.writeStripes[i].unlock();
+                        }
+                    default:
+                        return "Error: Unknown command";
+                }
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                // For example a value that is too long for the log, or a disk error in the WAL.
+                return "Error: " + e.getMessage();
+            }
+        }
+
+        private String withKeyLock(String key, java.util.function.Supplier<String> write) {
+            Lock lock = server.stripeFor(key);
+            lock.lock();
+            try {
+                return write.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private static final String READ_ONLY_ERROR = "Error: READONLY this node is a replica, send writes to the master";
+
+    private static void writeCommand(DataOutputStream out, String[] parts) throws IOException {
+        out.writeInt(parts.length);
+        for (String part : parts) {
+            out.writeUTF(part);
         }
     }
 }

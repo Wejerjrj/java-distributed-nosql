@@ -74,7 +74,8 @@ public class ReplicationIntegrationTest {
                 if (parts[0].equals("SET") && parts[1].equals("hero:1") && parts[2].equals("Batman")) {
                     receivedBatman = true;
                 }
-                if (parts[0].equals("SET_EX") && parts[1].equals("hero:2") && parts[2].equals("Superman")) {
+                // Keys with an expiry are sent with the remaining time in milliseconds.
+                if (parts[0].equals("SET_PX") && parts[1].equals("hero:2") && parts[2].equals("Superman")) {
                     receivedSuperman = true;
                 }
             }

@@ -9,6 +9,7 @@ import java.net.Socket;
 /**
  * Entry point for a replica database node.
  * A replica operates purely in-memory to maximize read throughput and does not utilize a Write-Ahead Log.
+ * It is read-only for clients: write commands must go to the master.
  * It maintains a persistent TCP connection to the master node, requests a full state synchronization
  * upon connection, and continuously streams real-time state changes.
  */
@@ -39,6 +40,8 @@ public class ReplicaNode {
                     outToMaster.writeUTF("SYNC");
                     outToMaster.flush();
 
+                    // The master sends its full state again, so drop what may be stale from a previous connection.
+                    replicaStore.flushAll();
                     System.out.println("[SYNC] Connected to master. Awaiting data stream...");
 
                     while (true) {
@@ -57,6 +60,8 @@ public class ReplicaNode {
 
                         if (command.equals("SET") && parts.length == 3) {
                             replicaStore.set(parts[1], parts[2]);
+                        } else if (command.equals("SET_PX") && parts.length == 4) {
+                            replicaStore.setExAt(parts[1], parts[2], System.currentTimeMillis() + Long.parseLong(parts[3]));
                         } else if (command.equals("SET_EX") && parts.length == 4) {
                             replicaStore.setEx(parts[1], parts[2], Integer.parseInt(parts[3]));
                         } else if (command.equals("DELETE") && parts.length == 2) {
@@ -81,7 +86,7 @@ public class ReplicaNode {
 
         syncThread.start();
 
-        DatabaseServer server = new DatabaseServer(replicaStore, 9001);
+        DatabaseServer server = new DatabaseServer(replicaStore, 9001, true);
         server.start();
     }
 }
