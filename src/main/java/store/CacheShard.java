@@ -40,8 +40,8 @@ public class CacheShard {
     }
 
     /**
-     * Retrieves the value associated with the specified key.
-     * Automatically handles lazy expiration and updates the LRU status.
+     * Retrieves the value associated with the specified key and updates the LRU status.
+     * An expired key is reported as missing; the cleaner thread removes it later.
      *
      * @param key The key to look up.
      * @return The associated value, or null if the key does not exist or has expired.
@@ -52,10 +52,9 @@ public class CacheShard {
             Node node = cache.get(key);
             if (node == null) return null;
 
-            if (node.expireAt > 0 && System.currentTimeMillis() > node.expireAt) {
-                removeNode(node);
-                cache.remove(key);
-                ttlQueue.remove(node);
+            // An expired key is only reported as missing here. It stays in the TTL heap,
+            // so the cleaner thread removes it from the shard and from the indexes together.
+            if (isExpired(node, System.currentTimeMillis())) {
                 return null;
             }
 
@@ -152,7 +151,7 @@ public class CacheShard {
         try {
             Node node = cache.get(key);
             if (node == null) return false;
-            return node.expireAt == 0 || System.currentTimeMillis() <= node.expireAt;
+            return !isExpired(node, System.currentTimeMillis());
         } finally {
             lock.unlock();
         }
@@ -170,7 +169,7 @@ public class CacheShard {
         lock.lock();
         try {
             Node node = cache.get(key);
-            if (node == null || (node.expireAt > 0 && System.currentTimeMillis() > node.expireAt)) {
+            if (node == null || isExpired(node, System.currentTimeMillis())) {
                 if (node != null) {
                     removeNode(node);
                     cache.remove(key);
@@ -204,11 +203,8 @@ public class CacheShard {
             if (node.expireAt == 0) return -1;
 
             long remain = node.expireAt - System.currentTimeMillis();
-            if (remain <= 0) {
-                removeNode(node);
-                cache.remove(key);
-                ttlQueue.remove(node);
-                return -2;
+            if (remain < 0) {
+                return -2; // removed later by the cleaner thread, together with the indexes
             }
             return remain / 1000;
         } finally {
