@@ -13,14 +13,14 @@ Measured with `Benchmark.java`: 100 threads, 1,000,000 operations per phase, in 
 
 | Operation | Concurrency | Throughput (ops/sec) | Time (ms) |
 | :--- | :--- | :--- | :--- |
-| **READ (GET)** | 100 Threads | **~3,496,503 ops/sec** | 286 ms |
-| **WRITE (SET)** | 100 Threads | **~436,872 ops/sec** | 2289 ms |
+| **READ (GET)** | 100 Threads | **~3,623,188 ops/sec** | 276 ms |
+| **WRITE (SET)** | 100 Threads | **~405,351 ops/sec** | 2467 ms |
 
-Output of the run these numbers come from:
+The table shows the median of 5 runs (30/12/2026). Output of those 5 runs (the header is printed once):
 
-![Benchmark output: 436,872 writes/sec and 3,496,503 reads/sec](docs/benchmark-result.png)
+![Benchmark output of 5 runs: writes 379,795 to 433,651 ops/sec, reads 2,994,012 to 3,891,051 ops/sec](docs/benchmark-result.png)
 
-> **How to read these numbers:** one run on my laptop, without JVM warm-up. They measure the storage engine directly, with no TCP and no disk (no WAL), so they are not what a client sees over the network.
+> **How to read these numbers:** the median of 5 runs on my laptop (on battery), without JVM warm-up; between runs, writes ranged from about 380K to 434K ops/sec and reads from about 3.0M to 3.9M. They measure the storage engine directly, with no TCP and no disk (no WAL), so they are not what a client sees over the network.
 >
 > **Why reads are much faster than writes:** reads of different shards never wait for each other. Every write, however, also updates the Trie and the AVL tree, and both indexes share one global lock. That lock is the main write bottleneck: in 5 runs, the same write workload on the shards alone (without the indexes) was 5.7x to 14.4x faster.
 
